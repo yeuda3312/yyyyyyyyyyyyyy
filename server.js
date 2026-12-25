@@ -54,12 +54,19 @@ const writeText = async (what, contents) => {
   if (j.responseStatus !== 'OK') throw new Error(j.message || 'write failed');
 };
 const save = () => (saving = saving
-  .then(() => writeText(DB_PATH, JSON.stringify(db)))
+  .then(() => writeText(DB_PATH, 'b64:' + Buffer.from(JSON.stringify(db)).toString('base64')))
   .catch(e => console.error('save:', e.message)));
 
 async function load() {
   const j = await yemotPost('GetTextFile', { what: DB_PATH });
-  if (j.responseStatus === 'OK' && j.contents) db = { ...db, ...JSON.parse(j.contents) };
+  if (j.responseStatus !== 'OK' || !j.contents) return;
+  try {
+    const raw = j.contents.trim();
+    const json = raw.startsWith('b64:') ? Buffer.from(raw.slice(4), 'base64').toString('utf8') : raw;
+    db = { ...db, ...JSON.parse(json) };
+  } catch (e) {
+    console.warn('bot-data.txt is damaged, starting empty:', e.message);
+  }
 }
 const user = phone => (db.users[phone] ||= { name: '', history: [], notes: [], contacts: {}, times: [] });
 
@@ -160,8 +167,11 @@ async function answer(history, question, system) {
   let text;
   try {
     let parts;
-    try { parts = await gemini(CHAT_MODELS, { ...body, tools: [{ google_search: {} }] }); }
-    catch { parts = await gemini(CHAT_MODELS, body); }
+    // חיפוש גוגל של Gemini עשוי להיות בתשלום, ולכן פועל רק עם GOOGLE_SEARCH=1
+    try {
+      const tools = process.env.GOOGLE_SEARCH === '1' ? [{ google_search: {} }] : undefined;
+      parts = await gemini(CHAT_MODELS, { ...body, tools });
+    } catch { parts = await gemini(CHAT_MODELS, body); }
     text = parts.filter(p => p.text && !p.thought).map(p => p.text).join(' ');
   } catch (e) {
     console.warn('gemini chat failed, using Groq:', e.message.slice(0, 3));
