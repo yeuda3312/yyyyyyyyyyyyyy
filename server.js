@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import express from 'express';
 import { YemotRouter } from 'yemot-router2';
 
@@ -149,16 +150,45 @@ async function gemini(models, body) {
 
 async function answer(history, question, system) {
   const now = new Date().toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem' });
-  const parts = await gemini(CHAT_MODELS, {
-    systemInstruction: { parts: [{ text: `${system}\nהזמן כעת בישראל: ${now}` }] },
+  const full = `${system}\nהזמן כעת בישראל: ${now}`;
+  const body = {
+    systemInstruction: { parts: [{ text: full }] },
     contents: [...history, { role: 'user', parts: [{ text: question }] }],
-    tools: [{ google_search: {} }],
     generationConfig: { maxOutputTokens: 2000 },
-  });
-  const text = parts.filter(p => p.text && !p.thought).map(p => p.text).join(' ')
-    .replace(/https?:\/\/\S+|\[\d+\]|[*_#`]/g, '').trim();
+  };
+  let text;
+  try {
+    let parts;
+    try { parts = await gemini(CHAT_MODELS, { ...body, tools: [{ google_search: {} }] }); }
+    catch { parts = await gemini(CHAT_MODELS, body); }
+    text = parts.filter(p => p.text && !p.thought).map(p => p.text).join(' ');
+  } catch (e) {
+    console.warn('gemini chat failed, using Groq:', e.message.slice(0, 3));
+    text = await groqChat(history, question, full);
+  }
+  text = (text || '').replace(/https?:\/\/\S+|\[\d+\]|[*_#`]/g, '').trim();
   if (!text) throw new Error('empty answer');
   return text;
+}
+
+async function groqChat(history, question, system) {
+  const messages = [
+    { role: 'system', content: system },
+    ...history.map(h => ({ role: h.role === 'model' ? 'assistant' : 'user', content: h.parts[0].text })),
+    { role: 'user', content: question },
+  ];
+  let lastError;
+  for (const model of ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b']) {
+    try {
+      const res = await withKeys(GROQ_KEYS, key => request('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model, messages, max_tokens: 1500 }),
+      }));
+      return (await res.json()).choices?.[0]?.message?.content;
+    } catch (e) { lastError = e; }
+  }
+  throw lastError;
 }
 
 async function speak(text, voice) {
@@ -179,10 +209,23 @@ async function speak(text, voice) {
 
 // ---------- השיחה ----------
 const router = YemotRouter({ printLog: true, timeout: '5m', defaults: { removeInvalidChars: true } });
-const say = text => [{ type: 'text', data: text }];
-const digits = (call, text, max = 1, keyboard = 'No') =>
-  call.read(say(text), 'tap', { max_digits: max, typing_playback_mode: keyboard });
-const tell = (call, text) => call.id_list_message(say(text), { prependToNextAction: true });
+const plain = text => [{ type: 'text', data: text }];
+const voiced = new Map();
+async function say(text) {
+  try {
+    if (!voiced.has(text)) {
+      const name = 'sys_' + createHash('md5').update(text).digest('hex').slice(0, 10);
+      voiced.set(text, await upload(await speak(text, 'Puck'), name));
+    }
+    return [{ type: 'file', data: voiced.get(text) }];
+  } catch (e) {
+    console.error('tts:', e.message.slice(0, 120));
+    return plain(text);
+  }
+}
+const digits = async (call, text, max = 1, keyboard = 'No') =>
+  call.read(await say(text), 'tap', { max_digits: max, typing_playback_mode: keyboard });
+const tell = async (call, text) => call.id_list_message(await say(text), { prependToNextAction: true });
 
 async function listen(call, prompt) {
   const path = await call.read(prompt, 'record', { no_confirm_menu: true, max_length: 180 });
@@ -248,13 +291,13 @@ async function phonebook(call, me) {
     const name = await digits(call, 'הקלידו את השם ובסיום סולמית', 20, 'HebrewKeyboard');
     if (act === '1') {
       me.contacts[name] = await digits(call, 'הקישו את המספר ובסיום סולמית', 15);
-      save(); tell(call, 'נשמר');
+      save(); await tell(call, 'נשמר');
     } else if (!me.contacts[name]) {
-      tell(call, 'השם לא נמצא');
+      await tell(call, 'השם לא נמצא');
     } else if (act === '2') {
       await dial(call, me.contacts[name]);
     } else {
-      delete me.contacts[name]; save(); tell(call, 'נמחק');
+      delete me.contacts[name]; save(); await tell(call, 'נמחק');
     }
   }
 }
@@ -268,11 +311,11 @@ async function adminMenu(call) {
       const n = await digits(call, 'הקישו מספר להוספה או הסרה וסולמית', 15);
       const had = db.allowed.includes(n);
       db.allowed = had ? db.allowed.filter(x => x !== n) : [...db.allowed, n];
-      save(); tell(call, had ? 'המספר הוסר' : 'המספר נוסף');
+      save(); await tell(call, had ? 'המספר הוסר' : 'המספר נוסף');
     } else if (act === '3') {
-      tell(call, db.log.slice(-5).map(l => `${l.who} שאל ${l.q}`).join(', ') || 'אין שאלות');
+      await tell(call, db.log.slice(-5).map(l => `${l.who} שאל ${l.q}`).join(', ') || 'אין שאלות');
     } else if (act === '4') {
-      tell(call, `משתמשים ${Object.keys(db.users).length}, מורשים ${db.allowed.length}`);
+      await tell(call, `משתמשים ${Object.keys(db.users).length}, מורשים ${db.allowed.length}`);
     }
   }
 }
@@ -282,7 +325,7 @@ router.get('/', async call => {
   const isAdmin = Boolean(ADMIN_PHONE) && phone === ADMIN_PHONE;
   const mode = call.values.mode;
   if (!isAdmin && db.allowed.length && !db.allowed.includes(phone)) {
-    return call.id_list_message(say('הקו פתוח למספרים מורשים בלבד'));
+    return call.id_list_message(await say('הקו פתוח למספרים מורשים בלבד'));
   }
   const me = user(phone);
   if (mode === 'admin') return isAdmin && ADMIN_PIN ? adminMenu(call) : call.go_to_folder('/');
@@ -290,11 +333,11 @@ router.get('/', async call => {
 
   const [, style] = MODES[mode] || MODES.pro;
   if (!me.name) {
-    me.name = (await listen(call, say('שלום, איך קוראים לך? אמרו את השם והקישו סולמית')))
+    me.name = (await listen(call, await say('שלום, איך קוראים לך? אמרו את השם והקישו סולמית')))
       .replace(/^(קוראים לי|שמי|אני) /, '').replace(/[.,!?]/g, '').slice(0, 20);
     save();
   }
-  let prompt = say(`שלום ${me.name}. אמרו את שאלתכם ובסיום הקישו סולמית`);
+  let prompt = await say(`שלום ${me.name}. אמרו את שאלתכם ובסיום הקישו סולמית`);
   let lastFile;
   let turn = 0;
 
@@ -303,11 +346,11 @@ router.get('/', async call => {
       const question = await listen(call, prompt);
       if (lastFile) remove(lastFile);
       lastFile = undefined;
-      if (!question) { prompt = say('לא שמעתי, נסו שוב'); continue; }
+      if (!question) { prompt = await say('לא שמעתי, נסו שוב'); continue; }
 
       me.times = me.times.filter(t => Date.now() - t < 12 * 3600e3);
       if (!isAdmin && me.times.length >= Number(QUOTA)) {
-        return call.id_list_message(say('הגעתם למכסת השאלות, נסו מאוחר יותר'));
+        return call.id_list_message(await say('הגעתם למכסת השאלות, נסו מאוחר יותר'));
       }
 
       // מחוץ ל-try: חיוג משתמש בחריגה פנימית של הספרייה
@@ -333,11 +376,11 @@ router.get('/', async call => {
           prompt = [{ type: 'file', data: lastFile }];
         } catch (e) {
           console.error('tts:', e.message);
-          prompt = say(reply);
+          prompt = plain(reply);
         }
       } catch (e) {
         console.error(e.message);
-        prompt = say('אירעה תקלה, נסו שוב');
+        prompt = await say('אירעה תקלה, נסו שוב');
       }
     }
   } finally {
