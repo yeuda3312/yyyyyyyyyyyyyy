@@ -33,9 +33,9 @@ const FILTER = `פעל תמיד לפי הכללים הבאים:
 const MODES = {
   fast:    ['Puck', 'ענה בקצרה ובמהירות, 2 עד 4 משפטים.'],
   pro:     ['Puck', 'תן תשובה מלאה ומפורטת.'],
-  jokes:   ['Fenrir', 'אתה מספר בדיחות ושנינויות נקיות וכשרות, בלי לשון הרע.'],
-  torah:   ['Charon', 'עסוק בתורה, מוסר וחיזוק בלבד. אל תפסוק הלכה למעשה; הפנה לרב.'],
-  explore: ['Enceladus', 'ידע כללי, היסטוריה יהודית וחידונים. סיים בשאלה או חידה.'],
+  jokes:   ['Puck', 'אתה מספר בדיחות ושנינויות נקיות וכשרות, בלי לשון הרע.'],
+  torah:   ['Puck', 'עסוק בתורה, מוסר וחיזוק בלבד. אל תפסוק הלכה למעשה; הפנה לרב.'],
+  explore: ['Puck', 'ידע כללי, היסטוריה יהודית וחידונים. סיים בשאלה או חידה.'],
 };
 
 // ---------- נתונים קבועים (קובץ בימות) ----------
@@ -60,6 +60,24 @@ async function load() {
   if (j.responseStatus === 'OK' && j.contents) db = { ...db, ...JSON.parse(j.contents) };
 }
 const user = phone => (db.users[phone] ||= { name: '', history: [], notes: [], contacts: {}, times: [] });
+
+// כמה מפתחות מופרדים בפסיקים: מפתח שנדחה או שמוצתה מכסתו מוחלף בבא
+const keyList = v => String(v).split(',').map(k => k.trim()).filter(Boolean);
+const GEMINI_KEYS = keyList(GEMINI_API_KEY);
+const GROQ_KEYS = keyList(GROQ_API_KEY);
+
+async function withKeys(keys, fn) {
+  let lastError;
+  for (const [i, key] of keys.entries()) {
+    try { return await fn(key); }
+    catch (e) {
+      lastError = e;
+      if (!/^(401|403|429)|API key/.test(e.message)) break;
+      console.warn(`key #${i + 1} failed: ${e.message.slice(0, 3)}`);
+    }
+  }
+  throw lastError;
+}
 
 async function request(url, options = {}, timeout = 25000) {
   const res = await fetch(url, { ...options, signal: AbortSignal.timeout(timeout) });
@@ -97,11 +115,11 @@ async function transcribe(audio) {
   form.set('model', 'whisper-large-v3-turbo');
   form.set('language', 'he');
   form.set('file', audio, 'caller.wav');
-  const res = await request('https://api.groq.com/openai/v1/audio/transcriptions', {
+  const res = await withKeys(GROQ_KEYS, key => request('https://api.groq.com/openai/v1/audio/transcriptions', {
     method: 'POST',
-    headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
+    headers: { Authorization: `Bearer ${key}` },
     body: form,
-  });
+  }));
   return (await res.json()).text?.trim() || '';
 }
 
@@ -110,14 +128,14 @@ async function gemini(models, body) {
   let lastError;
   for (const model of models) {
     try {
-      const res = await request(
+      const res = await withKeys(GEMINI_KEYS, key => request(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
           body: JSON.stringify(body),
         },
-      );
+      ));
       const parts = (await res.json()).candidates?.[0]?.content?.parts;
       if (parts?.length) return parts;
       lastError = new Error('empty response');
@@ -244,16 +262,13 @@ async function phonebook(call, me) {
 async function adminMenu(call) {
   if (await digits(call, 'הקישו קוד ניהול וסולמית', 10) !== ADMIN_PIN) return call.go_to_folder('/');
   while (true) {
-    const act = await digits(call, 'למורשים הקישו 1, לקול המערכת 2, לשאלות אחרונות 3, לנתונים 4, ליציאה 0');
+    const act = await digits(call, 'למורשים הקישו 1, לשאלות אחרונות 3, לנתונים 4, ליציאה 0');
     if (act === '0') return call.go_to_folder('/');
     if (act === '1') {
       const n = await digits(call, 'הקישו מספר להוספה או הסרה וסולמית', 15);
       const had = db.allowed.includes(n);
       db.allowed = had ? db.allowed.filter(x => x !== n) : [...db.allowed, n];
       save(); tell(call, had ? 'המספר הוסר' : 'המספר נוסף');
-    } else if (act === '2') {
-      const v = await digits(call, 'פאק 1, אורוס 2, פנריר 3, כארון 4, קול לפי שלוחה 0');
-      db.voice = ['', 'Puck', 'Orus', 'Fenrir', 'Charon'][v] || ''; save(); tell(call, 'עודכן');
     } else if (act === '3') {
       tell(call, db.log.slice(-5).map(l => `${l.who} שאל ${l.q}`).join(', ') || 'אין שאלות');
     } else if (act === '4') {
@@ -273,7 +288,7 @@ router.get('/', async call => {
   if (mode === 'admin') return isAdmin && ADMIN_PIN ? adminMenu(call) : call.go_to_folder('/');
   if (mode === 'phonebook') return phonebook(call, me);
 
-  const [voice, style] = MODES[mode] || MODES.pro;
+  const [, style] = MODES[mode] || MODES.pro;
   if (!me.name) {
     me.name = (await listen(call, say('שלום, איך קוראים לך? אמרו את השם והקישו סולמית')))
       .replace(/^(קוראים לי|שמי|אני) /, '').replace(/[.,!?]/g, '').slice(0, 20);
@@ -314,7 +329,7 @@ router.get('/', async call => {
         }
         try {
           const id = String(call.values.ApiCallId).replace(/\W/g, '').slice(-12);
-          lastFile = await upload(await speak(reply, db.voice || voice), `ai_${id}_${++turn}`);
+          lastFile = await upload(await speak(reply, 'Puck'), `ai_${id}_${++turn}`);
           prompt = [{ type: 'file', data: lastFile }];
         } catch (e) {
           console.error('tts:', e.message);
